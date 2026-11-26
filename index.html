@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>雙人槍戰 - QR連線版</title>
+<script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
+<style>
+*{margin:0;padding:0;box-sizing:border-box;touch-action:none;user-select:none;font-family:-apple-system}
+body{background:#111;color:#fff;overflow:hidden}
+#game{position:absolute;top:0;left:0;width:100vw;height:100vh}
+#ui{position:absolute;top:0;left:0;width:100%;padding:10px;display:flex;justify-content:space-between;z-index:10}
+.bar{width:110px;height:14px;background:#333;border-radius:7px;overflow:hidden}
+.fill{height:100%;transition:width .2s}
+#hpFill{background:#ff3b30;width:100%} #hp2Fill{background:#4cd964;width:100%}
+#lobby{position:absolute;inset:0;background:rgba(0,0,0,.95);z-index:100;display:flex;flex-direction:column;justify-content:center;align-items:center;gap:14px;padding:20px;text-align:center}
+.lbtn{padding:14px 30px;border-radius:14px;border:none;background:#4a90e2;color:#fff;font-weight:bold;font-size:17px}
+input{padding:12px;border-radius:10px;border:1px solid #555;background:#222;color:#fff;font-size:17px;width:230px;text-align:center}
+#qrBox{display:none;flex-direction:column;align-items:center;gap:8px;background:#fff;color:#000;padding:16px;border-radius:16px}
+#qrBox img{width:200px;height:200px}
+#roomInfo{position:absolute;top:58px;left:50%;transform:translateX(-50%);background:rgba(0,0,0,.7);padding:6px 14px;border-radius:20px;font-size:13px;z-index:11}
+#controls{position:absolute;bottom:0;left:0;width:100%;height:45vh;display:flex;justify-content:space-between;align-items:flex-end;padding:16px;z-index:10}
+#joy{width:130px;height:130px;background:rgba(255,255,255,.08);border-radius:50%;border:2px solid rgba(255,255,255,.2);position:relative}
+#stick{width:56px;height:56px;background:rgba(255,255,255,.6);border-radius:50%;position:absolute;left:37px;top:37px}
+.btn{border-radius:50%;border:none;font-weight:bold;color:#fff;display:flex;justify-content:center;align-items:center}
+#shoot{width:100px;height:100px;background:radial-gradient(#ff3b30,#a00)}
+#reload{width:65px;height:65px;background:#333;border:2px solid #666}
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="roomInfo">未連線</div>
+<div id="ui">
+<div><div style="font-size:11px">我 HP</div><div class="bar"><div id="hpFill" class="fill"></div></div>
+<div style="font-size:11px;margin-top:6px">隊友 HP</div><div class="bar"><div id="hp2Fill" class="fill"></div></div></div>
+<div id="ammo" style="font-weight:bold">30 / 30</div>
+</div>
+
+<div id="lobby">
+<h2 style="font-size:28px">🔫 雙人槍戰 QR連線</h2>
+<p style="opacity:.6;font-size:14px">一台開房間給 QR，另一台掃碼自動連</p>
+<button class="lbtn" id="hostBtn">我是主機 - 產生 QR</button>
+<div id="qrBox">
+<div style="font-weight:bold">用另一台 iPad 相機掃我</div>
+<img id="qrImg" src="">
+<div id="qrRoom" style="font-size:16px;color:#4a90e2;font-weight:bold"></div>
+<div style="font-size:12px;opacity:.6">掃碼後會自動跳出連結，點開即連線</div>
+<div id="qrStatus" style="font-size:13px">等待隊友掃碼...</div>
+</div>
+<div style="display:flex;gap:8px;align-items:center"><span>或手動輸入房號</span></div>
+<div style="display:flex;gap:8px"><input id="joinInput" placeholder="game-xxxx"><button class="lbtn" id="joinBtn" style="background:#333">加入</button></div>
+<button class="lbtn" id="soloBtn" style="background:#222">單人開始</button>
+</div>
+
+<div id="controls"><div id="joy"><div id="stick"></div></div><div style="display:flex;gap:10px"><button id="reload" class="btn">換彈</button><button id="shoot" class="btn">射擊</button></div></div>
+
+<script>
+const canvas=document.getElementById('game'), ctx=canvas.getContext('2d');
+let W,H; const resize=()=>{W=canvas.width=innerWidth;H=canvas.height=innerHeight}; resize(); addEventListener('resize',resize);
+let audioCtx; const sfx=()=>{ if(!audioCtx) audioCtx=new (AudioContext||webkitAudioContext)(); const o=audioCtx.createOscillator(), g=audioCtx.createGain(); o.connect(g); g.connect(audioCtx.destination); o.frequency.value=900; g.gain.setValueAtTime(.3,audioCtx.currentTime); g.gain.exponentialRampToValueAtTime(.01,audioCtx.currentTime+.08); o.start(); o.stop(audioCtx.currentTime+.08); };
+
+let peer, conn, isHost=false, myRoomId='';
+const player={x:0,y:0,r:18,hp:100,angle:0}, friend={x:0,y:0,r:18,hp:100,angle:0,active:false};
+const bullets=[], enemyBullets=[], enemies=[]; let ammo=30, move={x:0,y:0}, started=false;
+
+// 讀取 URL ?join=game-xxxx 自動加入
+const params=new URLSearchParams(location.search); const autoJoin=params.get('join');
+
+function makeQR(){
+  // QR 內容 = 這個網址 + ?join=房號
+  const base = location.origin + location.pathname;
+  const link = base + '?join=' + myRoomId;
+  // 用免費 QR API 產生圖片，不需後端
+  document.getElementById('qrImg').src = 'https://api.qrserver.com/v1/create-qr-code/?size=220x220&data=' + encodeURIComponent(link);
+  document.getElementById('qrRoom').textContent = myRoomId;
+  document.getElementById('qrBox').style.display='flex';
+  // 也可以複製連結
+  document.getElementById('qrStatus').innerHTML = '連結: <span style="font-size:11px">'+link+'</span>';
+}
+
+function createHost(){
+  myRoomId='game-'+Math.floor(1000+Math.random()*9000);
+  peer=new Peer(myRoomId);
+  peer.on('open',()=>{ makeQR(); document.getElementById('roomInfo').textContent='房號: '+myRoomId+' 等待掃碼'; });
+  peer.on('connection',c=>{ conn=c; isHost=true; setupConn(); });
+}
+function joinRoom(id){
+  if(!id) return; document.getElementById('roomInfo').textContent='正在連線 '+id+'...';
+  peer=new Peer(); peer.on('open',()=>{ conn=peer.connect(id); setupConn(); });
+}
+function setupConn(){
+  conn.on('open',()=>{ document.getElementById('roomInfo').textContent='已連線 ✅ '+conn.peer; startGame(); });
+  conn.on('data',d=>{
+    if(d.t=='pos'){ friend.x=d.x; friend.y=d.y; friend.angle=d.angle; friend.hp=d.hp; friend.active=true; document.getElementById('hp2Fill').style.width=d.hp+'%'; }
+    if(d.t=='bullet') enemyBullets.push(d.b);
+    if(d.t=='enemies' && !isHost){ enemies.length=0; d.enemies.forEach(e=>enemies.push(e)); }
+  });
+}
+function startGame(){ if(started) return; started=true; document.getElementById('lobby').style.display='none'; player.x=W*0.3; player.y=H/2; friend.x=W*0.7; friend.y=H/2; loop(); setInterval(()=>{ if(conn&&conn.open) conn.send({t:'pos',x:player.x,y:player.y,angle:player.angle,hp:player.hp}); },50); if(isHost) setInterval(()=>{ if(conn&&conn.open) conn.send({t:'enemies',enemies}); },100); }
+
+function shoot(){
+ if(ammo<=0){ ammo=30; return; } ammo--; document.getElementById('ammo').textContent=`${ammo} / 30`; sfx();
+ let target=null, md=9999; for(let e of enemies){ let d=Math.hypot(e.x-player.x,e.y-player.y); if(d<md){md=d;target=e} }
+ const b={x:player.x,y:player.y,vx:Math.cos(player.angle)*11,vy:Math.sin(player.angle)*11,life:90,targetId:target?enemies.indexOf(target):-1,trail:[]};
+ bullets.push(b); if(conn&&conn.open) conn.send({t:'bullet',b});
+}
+setInterval(()=>{ if(!isHost && peer) return; if(started && enemies.length<10){ const ang=Math.random()*Math.PI*2, r=Math.max(W,H)*0.6; enemies.push({x:player.x+Math.cos(ang)*r,y:player.y+Math.sin(ang)*r,r:18,hp:2,speed:0.8+Math.random()*0.7}); } },1200);
+
+function loop(){
+ player.x+=move.x*3.5; player.y+=move.y*3.5; player.x=Math.max(20,Math.min(W-20,player.x)); player.y+=0; player.y=Math.max(80,Math.min(H-120,player.y));
+ [...bullets,...enemyBullets].forEach(b=>{ b.trail=b.trail||[]; b.trail.push({x:b.x,y:b.y}); if(b.trail.length>5) b.trail.shift(); let target=null; if(b.targetId>=0) target=enemies[b.targetId]; else { let md=400; for(let e of enemies){ let d=Math.hypot(e.x-b.x,e.y-b.y); if(d<md){md=d;target=e}} } if(target){ const ang=Math.atan2(target.y-b.y,target.x-b.x), cur=Math.atan2(b.vy,b.vx); let diff=ang-cur; while(diff>Math.PI) diff-=Math.PI*2; while(diff<-Math.PI) diff+=Math.PI*2; const na=cur+diff*0.18, sp=Math.hypot(b.vx,b.vy); b.vx=Math.cos(na)*sp; b.vy=Math.sin(na)*sp; } b.x+=b.vx; b.y+=b.vy; b.life--; });
+ for(let i=bullets.length-1;i>=0;i--) if(bullets[i].life<=0) bullets.splice(i,1);
+ for(let i=enemyBullets.length-1;i>=0;i--) if(enemyBullets[i].life<=0) enemyBullets.splice(i,1);
+ for(let i=enemies.length-1;i>=0;i--){ const e=enemies[i]; const dx=player.x-e.x, dy=player.y-e.y, d=Math.hypot(dx,dy); e.x+=dx/d*e.speed; e.y+=dy/d*e.speed; if(d<36){ player.hp-=0.4; document.getElementById('hpFill').style.width=player.hp+'%'; } for(let b of [...bullets,...enemyBullets]) if(Math.hypot(b.x-e.x,b.y-e.y)<20){ e.hp--; if(e.hp<=0) enemies.splice(i,1); break; } }
+ draw(); requestAnimationFrame(loop);
+}
+function draw(){
+ ctx.fillStyle='#1a1a1a'; ctx.fillRect(0,0,W,H);
+ enemies.forEach(e=>{ ctx.fillStyle='#ff3b30'; ctx.beginPath(); ctx.arc(e.x,e.y,e.r,0,Math.PI*2); ctx.fill(); });
+ [...bullets,...enemyBullets].forEach(b=>{ ctx.strokeStyle='rgba(74,144,226,.5)'; ctx.beginPath(); (b.trail||[]).forEach((p,i)=>{ if(i==0) ctx.moveTo(p.x,p.y); else ctx.lineTo(p.x,p.y)}); ctx.lineTo(b.x,b.y); ctx.stroke(); ctx.fillStyle='#4a90e2'; ctx.beginPath(); ctx.arc(b.x,b.y,5,0,Math.PI*2); ctx.fill(); });
+ ctx.save(); ctx.translate(player.x,player.y); ctx.rotate(player.angle); ctx.fillStyle='#4a90e2'; ctx.beginPath(); ctx.arc(0,0,player.r,0,Math.PI*2); ctx.fill(); ctx.fillStyle='#fff'; ctx.fillRect(10,-3,20,6); ctx.restore();
+ if(friend.active){ ctx.save(); ctx.translate(friend.x,friend.y); ctx.rotate(friend.angle); ctx.fillStyle='#4cd964'; ctx.beginPath(); ctx.arc(0,0,friend.r,0,Math.PI*2); ctx.fill(); ctx.fillStyle='#fff'; ctx.fillRect(10,-3,20,6); ctx.restore(); }
+}
+
+document.getElementById('hostBtn').onclick=createHost;
+document.getElementById('joinBtn').onclick=()=>joinRoom(document.getElementById('joinInput').value.trim());
+document.getElementById('soloBtn').onclick=()=>{ isHost=true; startGame(); };
+document.getElementById('shoot').addEventListener('touchstart',e=>{e.preventDefault();shoot()});
+document.getElementById('reload').addEventListener('touchstart',e=>{e.preventDefault();ammo=30;document.getElementById('ammo').textContent=`${ammo} / 30`});
+const joy=document.getElementById('joy'), stick=document.getElementById('stick'); let jId=null;
+joy.addEventListener('touchstart',e=>jId=e.touches[0].identifier);
+joy.addEventListener('touchmove',e=>{ for(let t of e.touches) if(t.identifier==jId){ const r=joy.getBoundingClientRect(), cx=r.left+r.width/2, cy=r.top+r.height/2; let dx=t.clientX-cx, dy=t.clientY-cy; const d=Math.min(50,Math.hypot(dx,dy)), a=Math.atan2(dy,dx); dx=Math.cos(a)*d; dy=Math.sin(a)*d; stick.style.transform=`translate(${dx}px,${dy}px)`; move.x=dx/50; move.y=dy/50; }});
+joy.addEventListener('touchend',()=>{ stick.style.transform='translate(0,0)'; move.x=0; move.y=0; });
+canvas.addEventListener('touchmove',e=>{ for(let t of e.touches) if(t.clientX>W*0.4) player.angle=Math.atan2(t.clientY-player.y,t.clientX-player.x); });
+
+// 如果是被掃碼進來的，自動顯示加入中
+if(autoJoin){ document.getElementById('joinInput').value=autoJoin; document.getElementById('roomInfo').textContent='掃碼成功，正在自動加入 '+autoJoin; setTimeout(()=>joinRoom(autoJoin),500); }
+</script>
+</body>
+</html>
